@@ -34,7 +34,7 @@ for technique in techniques:
         "name" : technique["name"],
         "description" : technique.get("description",""),
         "platforms" : technique.get("x_mitre_platforms",[]),
-        "is_subtechnique" : technique.get("x_mitre_subtechnique",False),
+        "is_subtechnique" : technique.get("x_mitre_is_subtechnique",False),
         "source_url" : attack_reference.get("url"),
         "references" : technique.get("external_references",[]),
         "attack_release" : "20.0"
