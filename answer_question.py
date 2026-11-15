@@ -4,6 +4,8 @@ import argparse
 import json
 import re
 import sys
+from functools import partial
+from functools import partial
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -74,17 +76,19 @@ def ollama_chat(system_prompt, user_text, *, model, num_ctx, num_predict):
     return answer.strip()
 
 
-def generate_answer(question, context, model=DEFAULT_MODEL):
-    return ollama_chat(
+def generate_answer(question, context, model=DEFAULT_MODEL, *, chat=None):
+    return (chat or ollama_chat)(
         SYSTEM_PROMPT, f"Вопрос:\n{question}\n\nФрагменты:\n{context}",
         model=model, num_ctx=4096, num_predict=256,
     )
 
 
-def rewrite_query(question, model=DEFAULT_MODEL):
+def rewrite_query(question, model=DEFAULT_MODEL, *, chat=None):
     if not RUSSIAN_LETTER.search(question):
         return None
-    expansion = ollama_chat(REWRITE_PROMPT, question, model=model, num_ctx=4096, num_predict=64)
+    expansion = (chat or ollama_chat)(
+        REWRITE_PROMPT, question, model=model, num_ctx=4096, num_predict=64,
+    )
     original_ids = set(ATTACK_ID.findall(question.upper()))
     if any(attack_id not in original_ids for attack_id in ATTACK_ID.findall(expansion.upper())):
         print("Переформулировка добавила новый ATT&CK ID. Поиск по исходному вопросу.", file=sys.stderr)
@@ -93,7 +97,7 @@ def rewrite_query(question, model=DEFAULT_MODEL):
 
 
 def answer_question(question, searcher, *, model=DEFAULT_MODEL, top_k=5,
-                    max_chars=DEFAULT_MAX_CHARS, bm25_expansion=None):
+                    max_chars=DEFAULT_MAX_CHARS, bm25_expansion=None, generate=None):
     """Return the answer and the numbered sources it cites."""
     question = question.strip()
     if not question:
@@ -104,24 +108,58 @@ def answer_question(question, searcher, *, model=DEFAULT_MODEL, top_k=5,
     if not context:
         return INSUFFICIENT_CONTEXT, {}
 
-    answer = generate_answer(question, context, model=model)
+    answer = (generate or generate_answer)(question, context, model=model)
     if answer == NO_EVIDENCE:
         return INSUFFICIENT_CONTEXT, {}
 
     cited = dict.fromkeys(int(number) for number in re.findall(r"\[([0-9]+)\]", answer))
     if not cited or any(number < 1 or number > len(sources) for number in cited):
-        raise RuntimeError("Ollama вернул ответ без корректных ссылок на фрагменты.")
+        raise RuntimeError("Модель вернула ответ без корректных ссылок на фрагменты.")
     return answer, {number: sources[number - 1] for number in cited}
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Ответ по MITRE ATT&CK через локальную модель Ollama")
+def answer_with_search(question, args, chat):
+    from search_hybrid import HybridSearch
+
+    expansion = None
+    if args.rewrite_query:
+        rewrite = partial(rewrite_query, chat=chat) if chat else rewrite_query
+        try:
+            expansion = rewrite(question.strip(), model=args.model)
+        except RuntimeError as error:
+            if chat is None:
+                raise
+            print(f"Переформулировка: {error} Поиск по исходному вопросу.", file=sys.stderr)
+    if expansion:
+        print(f"Английская фраза для BM25: {expansion}", file=sys.stderr)
+
+    searcher = HybridSearch()
+    try:
+        return answer_question(
+            question, searcher, model=args.model,
+            top_k=args.top_k, max_chars=args.max_chars,
+            bm25_expansion=expansion,
+            generate=partial(generate_answer, chat=chat) if chat else None,
+        )
+    except RuntimeError as error:
+        if chat is None:
+            raise
+        raise RuntimeError(f"Ответ на вопрос: {error}") from error
+
+
+def main(*, provider="Ollama", default_model=DEFAULT_MODEL, chat=None):
+    parser = argparse.ArgumentParser(description=f"Ответ по MITRE ATT&CK через {provider}")
     parser.add_argument("question", nargs="?", help="Вопрос к базе знаний")
-    parser.add_argument("--model", default=DEFAULT_MODEL, help="Модель Ollama (по умолчанию %(default)s)")
+    parser.add_argument(
+        "--model", default=default_model, required=default_model is None,
+        help="Модель" if default_model is None else "Модель (по умолчанию %(default)s)",
+    )
     parser.add_argument("--top-k", type=int, default=5, help="Число документов из поиска")
     parser.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS, help="Лимит символов контекста")
-    parser.add_argument("--rewrite-query", action="store_true",
-                        help="Дополнить BM25 английской версией русского вопроса из Ollama")
+    parser.add_argument(
+        "--rewrite-query", action=argparse.BooleanOptionalAction, default=True,
+        help="Дополнять BM25 английской версией русского вопроса (включено по умолчанию)",
+    )
     args = parser.parse_args()
     if args.top_k < 1 or args.max_chars < 1:
         parser.error("--top-k и --max-chars должны быть положительными.")
@@ -130,17 +168,13 @@ def main():
     if not question.strip():
         parser.error("Введите вопрос.")
 
-    from search_hybrid import HybridSearch
+    from answer_group_relations import answer_group_relations
 
     try:
-        expansion = rewrite_query(question.strip(), model=args.model) if args.rewrite_query else None
-        if expansion:
-            print(f"Английская фраза для BM25: {expansion}", file=sys.stderr)
-        answer, sources = answer_question(
-            question, HybridSearch(), model=args.model,
-            top_k=args.top_k, max_chars=args.max_chars,
-            bm25_expansion=expansion,
-        )
+        result = answer_group_relations(question)
+        if result is None:
+            result = answer_with_search(question, args, chat)
+        answer, sources = result
     except (OSError, ValueError, RuntimeError) as error:
         parser.exit(status=2, message=f"Ошибка: {error}\n")
 
@@ -148,7 +182,7 @@ def main():
     if sources:
         print("\nИсточники")
         for number, chunk in sources.items():
-            print(f"[{number}] {chunk['chunk_id']}")
+            print(f"[{number}] {chunk.get('chunk_id') or chunk['document_id']}")
             for url in chunk_urls(chunk):
                 print(f"    {url}")
 
