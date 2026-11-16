@@ -41,7 +41,7 @@ def main():
     if not cases:
         raise ValueError("Нет проверочных вопросов.")
 
-    hybrid = HybridSearch()
+    hybrid = HybridSearch(rerank=False)
     semantic = hybrid.semantic
     document_ids = {chunk["document_id"] for chunk in semantic.chunks}
     for case in cases:

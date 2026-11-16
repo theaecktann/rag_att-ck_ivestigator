@@ -68,6 +68,8 @@ def main():
     parser = argparse.ArgumentParser(description="Сбор контекста из результатов поиска ATT&CK")
     parser.add_argument("query", nargs="?", help="Поисковый запрос")
     parser.add_argument("--top-k", type=int, default=5, help="Число документов из поиска")
+    parser.add_argument("--rerank", action=argparse.BooleanOptionalAction, default=True,
+                        help="Переранжировать кандидатов с MiniLM (включено по умолчанию)")
     parser.add_argument(
         "--max-chars", type=int, default=DEFAULT_MAX_CHARS,
         help="Лимит символов контекста (по умолчанию %(default)s)",
@@ -83,9 +85,9 @@ def main():
     from search_hybrid import HybridSearch
 
     try:
-        results = HybridSearch().search(query, top_k=args.top_k)
+        results = HybridSearch(rerank=args.rerank).search(query, top_k=args.top_k)
         context = build_context(results, max_chars=args.max_chars)
-    except (ValueError, OSError) as error:
+    except (ValueError, OSError, RuntimeError) as error:
         parser.exit(status=2, message=f"Ошибка: {error}\n")
 
     if context:

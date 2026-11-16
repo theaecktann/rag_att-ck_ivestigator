@@ -5,7 +5,6 @@ import json
 import re
 import sys
 from functools import partial
-from functools import partial
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 

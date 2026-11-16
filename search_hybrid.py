@@ -5,9 +5,11 @@ import re
 
 from rank_bm25 import BM25Okapi
 
+from reranker import Reranker
 from search_semantic import SemanticSearch, rank_documents
 
 CANDIDATE_POOL = 50
+RERANK_POOL = 20
 RRF_RANK_CONSTANT = 60
 TECHNIQUE_ID = re.compile(r"\bT[0-9]{4}(?:\.[0-9]{3})?\b(?!\.[0-9])", re.IGNORECASE)
 
@@ -79,12 +81,13 @@ def fuse_rankings(rankings, top_k=5, rank_constant=RRF_RANK_CONSTANT):
 
 class HybridSearch:
     def __init__(self, semantic=None, candidate_pool=CANDIDATE_POOL,
-                 rank_constant=RRF_RANK_CONSTANT):
+                 rank_constant=RRF_RANK_CONSTANT, *, rerank=True):
         if candidate_pool < 1 or rank_constant < 1:
             raise ValueError("candidate_pool и rank_constant должны быть положительными.")
         self.semantic = semantic if semantic is not None else SemanticSearch()
         self.candidate_pool = candidate_pool
         self.rank_constant = rank_constant
+        self.reranker = Reranker() if rerank else None
         self.bm25 = BM25Okapi([
             tokenize(chunk["text"]) for chunk in self.semantic.chunks
         ])
@@ -101,31 +104,41 @@ class HybridSearch:
             for attack_id in attack_ids if attack_id in self.techniques_by_attack_id
         ]
 
-    def lexical_search(self, query, top_k):
+    def lexical_search(self, query, top_k, *, bm25_expansion=None):
         if top_k < 1:
             raise ValueError("top_k должен быть положительным.")
         tokens = tokenize(query)
+        if bm25_expansion:
+            original_tokens = set(tokens)
+            tokens.extend(token for token in dict.fromkeys(tokenize(bm25_expansion))
+                          if token not in original_tokens)
         if not tokens:
             return []
         scores = self.bm25.get_scores(tokens)
         ranked = rank_documents(scores, self.semantic.chunks, top_k)
         return [result for result in ranked if result["score"] > 0]
 
-    def retrieve_candidates(self, query, top_k=5):
+    def retrieve_candidates(self, query, top_k=5, *, bm25_expansion=None):
         if top_k < 1:
             raise ValueError("top_k должен быть положительным.")
         if not query.strip():
             return {"bm25": [], "semantic": [], "exact": []}
         pool_size = max(self.candidate_pool, top_k)
         return {
-            "bm25": self.lexical_search(query, pool_size),
+            "bm25": self.lexical_search(query, pool_size, bm25_expansion=bm25_expansion),
             "semantic": self.semantic.search(query, top_k=pool_size),
             "exact": self.exact_search(query),
         }
 
-    def search(self, query, top_k=5):
-        candidates = self.retrieve_candidates(query, top_k)
-        return fuse_rankings(candidates, top_k, self.rank_constant)
+    def search(self, query, top_k=5, *, bm25_expansion=None):
+        if top_k < 1:
+            raise ValueError("top_k должен быть положительным.")
+        pool_size = max(top_k, RERANK_POOL) if self.reranker is not None else top_k
+        candidates = self.retrieve_candidates(query, pool_size, bm25_expansion=bm25_expansion)
+        results = fuse_rankings(candidates, pool_size, self.rank_constant)
+        if self.reranker is not None:
+            results = self.reranker.rerank(query, results)
+        return results[:top_k]
 
 
 def main():
@@ -134,13 +147,15 @@ def main():
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument("--candidate-pool", type=int, default=CANDIDATE_POOL)
     parser.add_argument("--rank-constant", type=int, default=RRF_RANK_CONSTANT)
+    parser.add_argument("--rerank", action=argparse.BooleanOptionalAction, default=True,
+                        help="Переранжировать кандидатов с MiniLM (включено по умолчанию)")
     args = parser.parse_args()
     query = args.query if args.query is not None else input("Поисковый запрос: ")
     try:
         searcher = HybridSearch(candidate_pool=args.candidate_pool,
-                                rank_constant=args.rank_constant)
+                                rank_constant=args.rank_constant, rerank=args.rerank)
         results = searcher.search(query, args.top_k)
-    except (ValueError, OSError) as error:
+    except (ValueError, OSError, RuntimeError) as error:
         parser.exit(status=2, message=f"Ошибка: {error}\n")
 
     if not results:
@@ -152,6 +167,8 @@ def main():
         if result["ranks"]:
             print("Оценка RRF:", round(result["score"], 6))
             print("Места в исходных выдачах:", result["ranks"])
+        if "reranker_score" in result:
+            print("Оценка реранкера:", round(result["reranker_score"], 6))
         print("ID документа:", result["document"]["document_id"])
         for chunk in result["matched_chunks"]:
             print("\nФрагмент:", chunk["chunk_id"])

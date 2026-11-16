@@ -14,13 +14,15 @@ GROUP_LIST = re.compile(
     re.IGNORECASE,
 )
 USES = re.compile(r"\b(?:uses|used|использовал[аи]?)\b", re.IGNORECASE)
-DISJUNCTION = re.compile(r"\b(?:или|либо|or)\b", re.IGNORECASE)
+DISJUNCTION = re.compile(r"(?<!-)\b(?:или|либо|or)\b", re.IGNORECASE)
 
 
 def answer_group_relations(question, documents_path=DOCUMENTS_PATH):
     """Return cited groups that have a direct uses link to each requested technique."""
-    if not GROUP_LIST.match(question.strip()) or not USES.search(question) or DISJUNCTION.search(question):
+    question = question.strip()
+    if not GROUP_LIST.match(question) or not USES.search(question) or DISJUNCTION.search(question):
         return None
+
     attack_ids = tuple(dict.fromkeys(match.group().upper() for match in TECHNIQUE_ID.finditer(question)))
     if not attack_ids:
         return None
@@ -46,13 +48,14 @@ def answer_group_relations(question, documents_path=DOCUMENTS_PATH):
 
     group_ids = set.intersection(*(set(groups) for groups in uses_by_technique.values()))
     techniques = ", ".join(attack_ids)
+    criteria = f"с прямой связью uses для каждой указанной техники ({techniques})"
     if not group_ids:
-        return f"В корпусе нет групп с прямой связью uses для всех указанных техник ({techniques}).", {}
+        return f"В корпусе нет групп {criteria}.", {}
 
     first_technique = uses_by_technique[attack_ids[0]]
     ordered_ids = sorted(group_ids, key=lambda group: (first_technique[group][0]["subject_name"].casefold(), group))
     sources = {}
-    lines = [f"Найдено групп с прямой связью uses для каждой указанной техники ({techniques}): {len(group_ids)}."]
+    lines = [f"В корпусе найдено групп {criteria}: {len(group_ids)}."]
     for group in ordered_ids:
         name = first_technique[group][0]["subject_name"]
         citations = []
