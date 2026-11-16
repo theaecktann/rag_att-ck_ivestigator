@@ -13,21 +13,37 @@ With the virtual environment active and the index built, run `./rag-attck-invest
 
 Supported requests to list groups by exact technique ID use a direct lookup over `documents.jsonl`. For a request covering several techniques, the lookup intersects group IDs and returns the records that support each match. This path runs locally without a model call.
 
-## Setup
+## Installation on Linux
 
-The commands below use Bash. The project has been tested with Python 3.14 on Linux.
+The commands below use Bash. You need Git, curl, and Python with `venv` and `pip`. The project has been tested with Python 3.14 on Linux. Internet access is required to download the corpus, dependencies, and model weights.
+
+### 1. Clone the repository and install the Python dependencies
 
 ```bash
+git clone https://github.com/theaecktann/rag_version_control.git
+cd rag_version_control
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install numpy rank-bm25 sentence-transformers rich
 ```
 
-### Build the corpus and index
+### 2. Download the ATT&CK corpus
 
-Download the ATT&CK Enterprise 20.0 STIX bundle and save it as `data/raw/enterprise-attack-20.0.json`. [STIX bundle](https://github.com/mitre-attack/attack-stix-data/blob/master/enterprise-attack/enterprise-attack-20.0.json)
+Run these commands from the repository root. [ATT&CK Enterprise 20.0 STIX bundle](https://github.com/mitre-attack/attack-stix-data/blob/master/enterprise-attack/enterprise-attack-20.0.json)
 
-Both extraction scripts currently use a fixed path. Set `project_dir` in `data/techniques_injection.py` and `data/procedures_injection.py` to your repository root.
+```bash
+mkdir -p data/raw
+curl -fL -o data/raw/enterprise-attack-20.0.json \
+  https://raw.githubusercontent.com/mitre-attack/attack-stix-data/master/enterprise-attack/enterprise-attack-20.0.json
+```
+
+Both extraction scripts use a fixed local path in the current checkout. In `data/techniques_injection.py` and `data/procedures_injection.py`, replace the `project_dir` assignment with the following line so each script can find the repository root.
+
+```python
+project_dir = Path(__file__).resolve().parents[1]
+```
+
+### 3. Download the embedding model and build the index
 
 Run once with network access to cache the tokenizer and the model used by the offline indexing scripts.
 
@@ -52,6 +68,17 @@ python build_embeddings.py
 ```
 
 The generated corpus lives in `data/processed/`. The NumPy embedding matrix, chunk IDs, and index manifest live in `data/embeddings/`. MiniLM downloads its weights to `data/model_cache/` the first time it runs.
+
+### 4. Verify the installation and launch the CLI
+
+Check the help output and run a lookup that works before configuring an answer model.
+
+```bash
+./rag-attck-investigator -help
+./rag-attck-investigator 'Which groups used T1490?'
+```
+
+To generate answers, either install and start Ollama and pull the model shown below, or get an API key and model ID from a Chat Completions provider. Then run `./rag-attck-investigator` and choose the backend in the menu. [Local model setup](#identify-a-technique-from-a-description) · [Hosted model setup](#use-a-hosted-model)
 
 ## Examples
 
@@ -115,5 +142,3 @@ python -m unittest discover -s tests
 ```
 
 The retrieval evaluation compares BM25 on whole documents, BM25 on chunks, E5, and hybrid RRF on the labelled cases in `tests/bm25_cases.jsonl`. It writes **Hit@1**, **Hit@5**, and **MRR@5** to `data/evaluation/retrieval_comparison.json`. The report measures retrieval before reranking and requires no LLM calls.
-
-The manual test set covers technique identification, platform metadata, and group relationships. [Questions and expected answers](tests/test_questions.txt)
