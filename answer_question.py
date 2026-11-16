@@ -172,7 +172,9 @@ def format_answer(answer, sources):
     return "\n".join(lines)
 
 
-def main(*, provider="Ollama", default_model=DEFAULT_MODEL, chat=None, configure_chat=None):
+def main(*, provider="Ollama", default_model=None, chat=None, configure_chat=None):
+    if default_model is None and configure_chat is None and chat is None:
+        default_model = DEFAULT_MODEL
     parser = argparse.ArgumentParser(description=f"Ответ по MITRE ATT&CK через {provider}")
     parser.add_argument("question", nargs="?", help="Вопрос к базе знаний")
     parser.add_argument(

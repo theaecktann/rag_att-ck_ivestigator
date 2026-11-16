@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Linux command-line interface for RAG ATT&CK Investigator."""
+
+import argparse
+import json
+import os
+import re
+import sys
+
+from answer_question import DEFAULT_MODEL, format_answer, resolve_question
+from build_context import DEFAULT_MAX_CHARS, chunk_urls
+
+TITLE = "RAG ATT&CK Investigator"
+TERMINAL_CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+
+
+def terminal_text(text):
+    return TERMINAL_CONTROLS.sub(lambda match: ascii(match.group())[1:-1], text)
+
+
+def report_error(code, message, as_json):
+    detail = json.dumps({"code": code, "message": message}) if as_json else message
+    print(terminal_text(detail), file=sys.stderr)
+
+
+class Parser(argparse.ArgumentParser):
+    json_errors = False
+
+    def error(self, message):
+        if not self.json_errors:
+            self.print_usage(sys.stderr)
+        report_error("usage_error", f"{message} Справка: ./rag-attck-investigator -help", self.json_errors)
+        self.exit(2)
+
+
+def make_parser():
+    parser = Parser(
+        prog="rag-attck-investigator", add_help=False, allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=f"""{TITLE} — поиск по MITRE ATT&CK и ответы с источниками.
+
+Примеры
+  ./rag-attck-investigator
+  ./rag-attck-investigator --backend local 'Что такое T1486?'
+  ./rag-attck-investigator --backend api --model my-model 'Что такое T1486?'
+  printf '%s\\n' 'What is T1486?' | ./rag-attck-investigator --json
+""",
+        epilog="""Для API задай LLM_API_BASE_URL и API_KEY или введи их в терминале.
+--api-url имеет приоритет над LLM_API_BASE_URL. Лимит ответа задаёт LLM_API_MAX_OUTPUT_TOKENS.
+Коды выхода: 0 — успех, 1 — ошибка выполнения, 2 — ошибка ввода, 130 — Ctrl+C, 141 — закрытый канал вывода.
+Документация: README.md""",
+    )
+    parser.add_argument("-h", "--help", "-help", action="help", help="Показать справку и выйти")
+    parser.add_argument("question", metavar="ВОПРОС", nargs="?", help="Вопрос или - для чтения из stdin")
+    parser.add_argument("--backend", choices=("local", "api"),
+                        help="Ollama или Chat Completions API (по умолчанию local вне диалога)")
+    parser.add_argument("--model", metavar="ID", help=f"ID модели (локальная по умолчанию {DEFAULT_MODEL})")
+    parser.add_argument("--api-url", metavar="URL", help="Базовый HTTPS-адрес провайдера API")
+    parser.add_argument("--top-k", type=int, default=5, help="Число документов (по умолчанию %(default)s)")
+    parser.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS,
+                        help="Лимит символов контекста (по умолчанию %(default)s)")
+    parser.add_argument("--rerank", action=argparse.BooleanOptionalAction, default=True,
+                        help="Реранкинг MiniLM (включён по умолчанию)")
+    parser.add_argument("--rewrite-query", action=argparse.BooleanOptionalAction, default=True,
+                        help="Английская переформулировка для BM25 (включена по умолчанию)")
+    parser.add_argument("--json", action="store_true", help="Вывести ответ и источники в JSON")
+    parser.add_argument("--plain", action="store_true", help="Линейный вывод без оформления")
+    parser.add_argument("--no-input", action="store_true", help="Запретить интерактивные приглашения")
+    return parser
+
+
+def prompt(label):
+    print(f"{label}: ", end="", file=sys.stderr, flush=True)
+    return input().strip()
+
+
+def prepare_question(args, interactive, view=None):
+    question = args.question
+    if question == "-" or (question is None and not sys.stdin.isatty()):
+        question = sys.stdin.read()
+    if question is None and not interactive:
+        raise ValueError("Передай вопрос аргументом или через stdin.")
+    if question is not None and not question.strip():
+        raise ValueError("Введите непустой вопрос.")
+
+    ask = view.prompt if view is not None else prompt
+    if view is not None and question is None:
+        view.start(TITLE)
+
+    backend = args.backend
+    if backend is None and question is None:
+        if view is None:
+            print(TITLE, file=sys.stderr)
+            choice = ask("Модель [1 — локальная Ollama, 2 — API, Enter — локальная]")
+        else:
+            choice = view.choose_backend()
+        while choice not in ("", "1", "2"):
+            choice = ask("Выбери 1 для Ollama или 2 для API")
+        backend = "api" if choice == "2" else "local"
+
+    chat = None
+    if backend == "api":
+        from answer_question_api import configure_chat
+
+        if args.model is None and interactive:
+            args.model = ask("ID модели API")
+        if not args.model or not args.model.strip():
+            raise ValueError("Укажи ID модели API через --model.")
+        chat = configure_chat(base_url=args.api_url, allow_prompt=interactive)
+    else:
+        if args.api_url is not None:
+            raise ValueError("Флаг --api-url используется вместе с --backend api.")
+        if args.model is None:
+            args.model = DEFAULT_MODEL
+    args.model = args.model.strip()
+    if not args.model:
+        raise ValueError("Укажи непустой ID модели.")
+
+    question = ask("Вопрос") if question is None else question.strip()
+    if not question:
+        raise ValueError("Введите непустой вопрос.")
+    return question, chat
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    flags = argv[:argv.index("--")] if "--" in argv else argv
+    parser = make_parser()
+    parser.json_errors = "--json" in flags
+    args = parser.parse_args(argv)
+    if min(args.top_k, args.max_chars) < 1:
+        parser.error("--top-k и --max-chars должны быть положительными.")
+    ci = os.environ.get("CI", "").strip().lower() not in ("", "0", "false")
+    interactive = (sys.stdin.isatty() and sys.stdout.isatty() and sys.stderr.isatty()
+                   and not args.no_input and not args.json and not ci)
+    view = None
+    if interactive and not args.plain and os.environ.get("TERM") not in (None, "", "dumb"):
+        from investigator_ui import TerminalView
+
+        monochrome = bool(os.environ.get("NO_COLOR"))
+        view = TerminalView(color=not monochrome, ascii_only=monochrome)
+
+    try:
+        question, chat = prepare_question(args, interactive, view)
+    except EOFError:
+        parser.error("Ввод завершился. Передай вопрос и параметры при запуске.")
+    except ValueError as error:
+        parser.error(str(error))
+
+    if view is None and sys.stderr.isatty() and not args.json:
+        print("Ищу источники и готовлю ответ…", file=sys.stderr, flush=True)
+    try:
+        answer, sources = resolve_question(question, args, chat, rerank=args.rerank,
+                                           on_stage=view.step if view is not None else None)
+    except (OSError, ValueError, RuntimeError) as error:
+        report_error("answer_failed", f"Ошибка: {error}", args.json)
+        return 1
+
+    if args.json:
+        data = {"answer": answer, "sources": [
+            {"number": number, "document_id": chunk["document_id"],
+             "chunk_id": chunk.get("chunk_id"), "urls": chunk_urls(chunk)}
+            for number, chunk in sources.items()
+        ]}
+        print(json.dumps(data), flush=True)
+    elif view is not None:
+        view.answer(answer, sources, terminal_text)
+    else:
+        print(terminal_text(format_answer(answer, sources)), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\nПрервано.", file=sys.stderr)
+        sys.exit(130)
+    except BrokenPipeError:
+        sys.stdout = None
+        sys.exit(141)

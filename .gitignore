@@ -1,0 +1,7 @@
+# Downloaded embedding model weights and Hugging Face cache.
+/data/model_cache/
+
+# Local environment files may contain API keys.
+.env
+.env.*
+!.env.example
