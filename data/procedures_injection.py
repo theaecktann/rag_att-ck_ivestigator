@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 
-project_dir = Path("/home/aecktann/projects/rag")
+project_dir = Path(__file__).resolve().parents[1]
 source_path = project_dir / "data/raw/enterprise-attack-20.0.json"
 
 with source_path.open(encoding="utf-8") as file:
