@@ -1,17 +1,17 @@
-"""Run the ATT&CK pipeline with Responses API or compatible Chat Completions."""
+"""Run the ATT&CK pipeline with a user-configured Chat Completions API."""
 
 import json
 import os
 import sys
+import warnings
 from functools import partial
+from getpass import GetPassWarning, getpass
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from answer_question import main
 
-DEFAULT_MODEL = "gpt-5-mini"
-RESPONSES_URL = "https://api.openai.com/v1/responses"
 DEFAULT_MAX_OUTPUT_TOKENS = 4096
 
 
@@ -21,10 +21,7 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def post_json(endpoint, payload, key_variable):
-    api_key = os.environ.get(key_variable, "").strip()
-    if not api_key:
-        raise RuntimeError(f"Задай переменную окружения {key_variable}.")
+def post_json(endpoint, payload, api_key):
     request = Request(
         endpoint,
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -35,7 +32,7 @@ def post_json(endpoint, payload, key_variable):
             return json.load(response)
     except HTTPError as error:
         hints = {
-            401: f"Проверь {key_variable}.",
+            401: "Проверь API_KEY или введённый ключ.",
             403: "Проверь права ключа и доступ к API.",
             404: "Проверь адрес API, название модели и доступ к ней.",
             429: "Проверь лимиты запросов и баланс проекта.",
@@ -48,41 +45,12 @@ def post_json(endpoint, payload, key_variable):
         raise RuntimeError("API вернул некорректный JSON.") from error
 
 
-def openai_chat(system_prompt, user_text, *, model, num_ctx, num_predict,
-                max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS):
-    payload = {
-        "model": model,
-        "instructions": system_prompt,
-        "input": user_text,
-        # The output budget also includes reasoning tokens on reasoning models.
-        "max_output_tokens": max_output_tokens,
-        "store": False,
-    }
-    data = post_json(RESPONSES_URL, payload, "OPENAI_API_KEY")
-
-    if isinstance(data, dict) and data.get("status") == "incomplete":
-        details = data.get("incomplete_details") or {}
-        if details.get("reason") == "max_output_tokens":
-            raise RuntimeError(generation_limit_message(max_output_tokens))
-    if not isinstance(data, dict) or data.get("status") != "completed":
-        raise RuntimeError("OpenAI API не завершил генерацию ответа.")
-
-    text = "\n".join(
-        part["text"]
-        for item in data.get("output", []) if item.get("type") == "message"
-        for part in item.get("content", []) if part.get("type") == "output_text"
-    ).strip()
-    if not text:
-        raise RuntimeError("OpenAI API не вернул текстовый ответ.")
-    return text
-
-
 def generation_limit_message(max_output_tokens):
     return (f"Ответ API достиг лимита генерации ({max_output_tokens} токенов). "
             "Увеличь LLM_API_MAX_OUTPUT_TOKENS в пределах лимита модели.")
 
 
-def compatible_chat(system_prompt, user_text, *, model, num_ctx, num_predict, endpoint,
+def compatible_chat(system_prompt, user_text, *, model, num_ctx, num_predict, endpoint, api_key,
                     max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS):
     payload = {
         "model": model,
@@ -93,7 +61,7 @@ def compatible_chat(system_prompt, user_text, *, model, num_ctx, num_predict, en
         "max_tokens": max_output_tokens,
         "stream": False,
     }
-    data = post_json(endpoint, payload, "LLM_API_KEY")
+    data = post_json(endpoint, payload, api_key)
     try:
         choice = data["choices"][0]
     except (KeyError, IndexError, TypeError) as error:
@@ -109,7 +77,7 @@ def compatible_chat(system_prompt, user_text, *, model, num_ctx, num_predict, en
     return text.strip()
 
 
-def run():
+def configure_chat(*, base_url=None, allow_prompt=True):
     try:
         max_output_tokens = int(os.environ.get("LLM_API_MAX_OUTPUT_TOKENS", DEFAULT_MAX_OUTPUT_TOKENS))
     except ValueError:
@@ -117,22 +85,37 @@ def run():
     if max_output_tokens < 1:
         raise ValueError("LLM_API_MAX_OUTPUT_TOKENS должна быть положительным целым числом.")
 
-    base_url = os.environ.get("LLM_API_BASE_URL", "").strip()
+    if base_url is None:
+        base_url = os.environ.get("LLM_API_BASE_URL", "").strip()
+        if not base_url and allow_prompt:
+            print("Базовый HTTPS-адрес API: ", end="", file=sys.stderr, flush=True)
+            base_url = input().strip()
     if not base_url:
-        main(provider="OpenAI API", default_model=DEFAULT_MODEL,
-             chat=partial(openai_chat, max_output_tokens=max_output_tokens))
-        return
+        raise ValueError("Укажи базовый HTTPS-адрес через LLM_API_BASE_URL.")
 
     url = urlsplit(base_url)
     if url.scheme != "https" or not url.hostname or url.username is not None or url.query or url.fragment:
         raise ValueError("Задай LLM_API_BASE_URL как базовый HTTPS-адрес API без учётных данных.")
     endpoint = base_url.rstrip("/") + "/chat/completions"
-    main(provider="Chat Completions API", default_model=None,
-         chat=partial(compatible_chat, endpoint=endpoint, max_output_tokens=max_output_tokens))
+
+    api_key = os.environ.get("API_KEY", "").strip()
+    if not api_key and allow_prompt:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", GetPassWarning)
+            try:
+                api_key = getpass("Ключ API (API_KEY): ").strip()
+            except GetPassWarning:
+                raise ValueError("Скрытый ввод недоступен. Задай переменную окружения API_KEY.") from None
+    if not api_key:
+        raise ValueError("Введи ключ или задай переменную окружения API_KEY.")
+
+    return partial(compatible_chat, endpoint=endpoint, api_key=api_key,
+                   max_output_tokens=max_output_tokens)
+
+
+def run():
+    main(provider="Chat Completions API", configure_chat=configure_chat)
 
 
 if __name__ == "__main__":
-    try:
-        run()
-    except ValueError as error:
-        sys.exit(f"Ошибка: {error}")
+    run()

@@ -1,6 +1,8 @@
-# MITRE ATT&CK RAG
+# RAG ATT&CK Investigator
 
 A Python command-line project for asking questions about MITRE ATT&CK Enterprise. It identifies techniques from descriptions of observed behavior, retrieves supporting passages, and generates answers with numbered citations. It can also list the groups that the local corpus directly links to one or more techniques.
+
+With the virtual environment active and the index built, run `./rag-attck-investigator` to choose local Ollama or a hosted API and enter a question. The terminal view shows progress and groups links by citation. Use `./rag-attck-investigator -help` to see all flags. `-h` and `--help` open the same help page.
 
 ## How it works
 
@@ -18,7 +20,7 @@ The commands below use Bash. The project has been tested with Python 3.14 on Lin
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install numpy rank-bm25 sentence-transformers
+python -m pip install numpy rank-bm25 sentence-transformers rich
 ```
 
 ### Build the corpus and index
@@ -59,7 +61,7 @@ With Ollama running, pull the default Qwen model and ask a question in Russian. 
 
 ```bash
 ollama pull qwen3:4b-instruct-2507-q4_K_M
-python answer_question.py 'Как называется техника, при которой данные шифруют, чтобы сделать их недоступными?'
+./rag-attck-investigator --backend local 'Как называется техника, при которой данные шифруют, чтобы сделать их недоступными?'
 ```
 
 Use `--no-rewrite-query` to disable English query expansion. To inspect passages without generating an answer, run the context builder with a technique ID. `build_context.py` and `search_hybrid.py` also accept `--no-rerank` for comparison.
@@ -71,24 +73,39 @@ python build_context.py 'What is technique T1486?' --top-k 2
 ### Find groups linked to two techniques
 
 ```bash
-python answer_question.py 'Which groups used both T1490 and T1489?'
+./rag-attck-investigator 'Which groups used both T1490 and T1489?'
 ```
 
 The Enterprise 20.0 corpus yields **Medusa Group**, **Sandworm Team**, and **Wizard Spider**, with source records for both technique links for each group.
 
 ### Use a hosted model
 
-`answer_question_api.py` uses OpenAI Responses with `gpt-5-mini` by default and reads `OPENAI_API_KEY`. For a provider with an OpenAI-compatible Chat Completions endpoint, set `LLM_API_BASE_URL` and `LLM_API_KEY` and pass the provider's model ID with `--model`. Retrieval runs locally. The selected provider receives the question for query expansion and the question with the selected passages for answer generation.
+Choose `--backend api` in a terminal to enter the provider's model ID, base HTTPS URL, and API key before entering your question. The provider must support Chat Completions. The base URL typically ends in `/v1`. The command appends `/chat/completions`. The API key prompt hides your input.
 
 ```bash
-read -rsp 'OpenAI API key: ' OPENAI_API_KEY
-export OPENAI_API_KEY
-printf '\n'
-python answer_question_api.py 'What is technique T1486?'
-unset OPENAI_API_KEY
+./rag-attck-investigator --backend api
 ```
 
-Enter API keys through the terminal or a secret manager and keep them out of source files and Git history.
+You can also supply the model with `--model`, the base URL with `--api-url` or `LLM_API_BASE_URL`, and the key with `API_KEY`. The URL flag takes precedence. Replace the example URL and model ID with the values from your provider.
+
+```bash
+export LLM_API_BASE_URL='https://provider.example/v1'
+read -rsp 'API key: ' API_KEY
+export API_KEY
+printf '\n'
+./rag-attck-investigator --backend api --model 'your-model-id' 'What is technique T1486?'
+unset API_KEY LLM_API_BASE_URL
+```
+
+Retrieval runs locally. The provider receives the question during query expansion and receives the question and selected passages during answer generation. Keep API keys out of source files and Git history.
+
+### Use the CLI in a script
+
+With a question argument or piped input, the CLI defaults to Ollama. `--json` writes an object with `answer` and `sources` to stdout. `--plain` selects linear text output, `NO_COLOR=1` selects a monochrome terminal view, and `--no-input` disables interactive prompts. Exit codes are `0` for success, `1` for runtime errors, `2` for invalid input or configuration, `130` for Ctrl+C, and `141` for a closed output pipe.
+
+```bash
+printf '%s\n' 'Which groups used both T1490 and T1489?' | ./rag-attck-investigator --json
+```
 
 ## Evaluation
 

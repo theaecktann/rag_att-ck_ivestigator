@@ -96,7 +96,7 @@ def rewrite_query(question, model=DEFAULT_MODEL, *, chat=None):
 
 
 def answer_question(question, searcher, *, model=DEFAULT_MODEL, top_k=5,
-                    max_chars=DEFAULT_MAX_CHARS, bm25_expansion=None, generate=None):
+                    max_chars=DEFAULT_MAX_CHARS, bm25_expansion=None, generate=None, on_stage=None):
     """Return the answer and the numbered sources it cites."""
     question = question.strip()
     if not question:
@@ -107,6 +107,8 @@ def answer_question(question, searcher, *, model=DEFAULT_MODEL, top_k=5,
     if not context:
         return INSUFFICIENT_CONTEXT, {}
 
+    if on_stage is not None:
+        on_stage("Формирую ответ по найденным источникам…")
     answer = (generate or generate_answer)(question, context, model=model)
     if answer == NO_EVIDENCE:
         return INSUFFICIENT_CONTEXT, {}
@@ -117,11 +119,13 @@ def answer_question(question, searcher, *, model=DEFAULT_MODEL, top_k=5,
     return answer, {number: sources[number - 1] for number in cited}
 
 
-def answer_with_search(question, args, chat):
+def answer_with_search(question, args, chat, *, rerank=True, on_stage=None):
     from search_hybrid import HybridSearch
 
     expansion = None
     if args.rewrite_query:
+        if on_stage is not None and RUSSIAN_LETTER.search(question):
+            on_stage("Переформулирую вопрос для поиска…")
         rewrite = partial(rewrite_query, chat=chat) if chat else rewrite_query
         try:
             expansion = rewrite(question.strip(), model=args.model)
@@ -132,13 +136,16 @@ def answer_with_search(question, args, chat):
     if expansion:
         print(f"Английская фраза для BM25: {expansion}", file=sys.stderr)
 
-    searcher = HybridSearch()
+    if on_stage is not None:
+        on_stage("Ищу источники в корпусе…")
+    searcher = HybridSearch(rerank=rerank)
     try:
         return answer_question(
             question, searcher, model=args.model,
             top_k=args.top_k, max_chars=args.max_chars,
             bm25_expansion=expansion,
             generate=partial(generate_answer, chat=chat) if chat else None,
+            on_stage=on_stage,
         )
     except RuntimeError as error:
         if chat is None:
@@ -146,12 +153,32 @@ def answer_with_search(question, args, chat):
         raise RuntimeError(f"Ответ на вопрос: {error}") from error
 
 
-def main(*, provider="Ollama", default_model=DEFAULT_MODEL, chat=None):
+def resolve_question(question, args, chat, *, rerank=True, on_stage=None):
+    from answer_group_relations import answer_group_relations
+
+    result = answer_group_relations(question)
+    if result is not None:
+        return result
+    return answer_with_search(question, args, chat, rerank=rerank, on_stage=on_stage)
+
+
+def format_answer(answer, sources):
+    lines = [answer]
+    if sources:
+        lines.extend(["", "Источники"])
+        for number, chunk in sources.items():
+            lines.append(f"[{number}] {chunk.get('chunk_id') or chunk['document_id']}")
+            lines.extend(f"    {url}" for url in chunk_urls(chunk))
+    return "\n".join(lines)
+
+
+def main(*, provider="Ollama", default_model=DEFAULT_MODEL, chat=None, configure_chat=None):
     parser = argparse.ArgumentParser(description=f"Ответ по MITRE ATT&CK через {provider}")
     parser.add_argument("question", nargs="?", help="Вопрос к базе знаний")
     parser.add_argument(
-        "--model", default=default_model, required=default_model is None,
-        help="Модель" if default_model is None else "Модель (по умолчанию %(default)s)",
+        "--model", default=default_model,
+        help="ID модели (можно ввести при запуске)" if default_model is None
+        else "Модель (по умолчанию %(default)s)",
     )
     parser.add_argument("--top-k", type=int, default=5, help="Число документов из поиска")
     parser.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS, help="Лимит символов контекста")
@@ -163,27 +190,27 @@ def main(*, provider="Ollama", default_model=DEFAULT_MODEL, chat=None):
     if args.top_k < 1 or args.max_chars < 1:
         parser.error("--top-k и --max-chars должны быть положительными.")
 
-    question = args.question if args.question is not None else input("Вопрос: ")
+    try:
+        if args.model is None:
+            args.model = input("ID модели: ").strip()
+        if not args.model.strip():
+            parser.error("Укажи ID модели.")
+        if configure_chat is not None:
+            chat = configure_chat()
+        question = args.question if args.question is not None else input("Вопрос: ")
+    except EOFError:
+        parser.error("Не удалось прочитать ввод. Проверь параметры запуска.")
+    except ValueError as error:
+        parser.error(str(error))
     if not question.strip():
         parser.error("Введите вопрос.")
 
-    from answer_group_relations import answer_group_relations
-
     try:
-        result = answer_group_relations(question)
-        if result is None:
-            result = answer_with_search(question, args, chat)
-        answer, sources = result
+        answer, sources = resolve_question(question, args, chat)
     except (OSError, ValueError, RuntimeError) as error:
         parser.exit(status=2, message=f"Ошибка: {error}\n")
 
-    print(answer)
-    if sources:
-        print("\nИсточники")
-        for number, chunk in sources.items():
-            print(f"[{number}] {chunk.get('chunk_id') or chunk['document_id']}")
-            for url in chunk_urls(chunk):
-                print(f"    {url}")
+    print(format_answer(answer, sources))
 
 
 if __name__ == "__main__":
